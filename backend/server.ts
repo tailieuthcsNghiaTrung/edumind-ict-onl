@@ -1407,7 +1407,7 @@ interface IncomingMessage {
       let response;
       try {
         response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-2.5-flash',
           contents: trimmedHistory,
           config: {
             systemInstruction,
@@ -1416,7 +1416,7 @@ interface IncomingMessage {
         });
       } catch (primaryErr) {
         const primaryMsg = sanitizeErrorSnippet(primaryErr);
-        console.warn('Assistant primary model (gemini-4-hydrogen) failed, falling back to gemini-3.1-flash-lite:', primaryMsg);
+        console.warn('Assistant primary model (gemini-2.5-flash) failed, falling back to gemini-3.1-flash-lite:', primaryMsg);
         if (
           primaryMsg.includes('403') ||
           primaryMsg.includes('API_KEY_INVALID') ||
@@ -1699,12 +1699,12 @@ interface IncomingMessage {
         },
       };
 
-      const requestAi = async (modelName: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite') =>
+      const requestAi = async (modelName: 'gemini-2.5-flash' | 'gemini-3.1-flash-lite') =>
         ai.models.generateContent({
           model: modelName,
           contents: promptText,
           config: {
-            ...(modelName === 'gemini-4-hydrogen'
+            ...(modelName === 'gemini-2.5-flash'
               ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
               : {}),
             responseMimeType: 'application/json',
@@ -1713,10 +1713,10 @@ interface IncomingMessage {
         });
 
       const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      const attemptModels: Array<'gemini-4-hydrogen' | 'gemini-3.1-flash-lite'> = [
-        'gemini-4-hydrogen',
+      const attemptModels: Array<'gemini-2.5-flash' | 'gemini-3.1-flash-lite'> = [
+        'gemini-2.5-flash',
         'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
+        'gemini-2.5-flash',
         'gemini-3.1-flash-lite',
       ];
 
