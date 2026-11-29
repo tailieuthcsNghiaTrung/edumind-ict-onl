@@ -1,23 +1,19 @@
-# EduMind ICT Online – bản vá AI cho Vercel
+# EduMind ICT Online – Bản vá sửa triệt để lỗi kết nối AI trên Vercel
 
-## Thay đổi trong bản vá
-- Cấu hình thời gian chạy tối đa 60 giây cho Vercel Function `api/index.ts`.
-- Giữ nguyên mã giao diện, ngân hàng câu hỏi, Firebase và các chức năng hiện có.
-- Không nhúng API key vào mã nguồn.
+## Nguyên nhân lỗi lặp lại
+1. Trong `api/index.ts`, tên model mặc định đang đặt là `gemini-4-hydrogen` và `gemini-3.5-flash-lite` (không tồn tại trên Google Gemini API), đồng thời nhánh dự phòng chỉ thử lại khi gặp lỗi `404`.
+2. Trên Vercel, nếu chưa đặt biến `GEMINI_MODEL` (hoặc đặt nhầm model chưa hỗ trợ), mọi yêu cầu tạo câu hỏi AI và Trợ lý học tập đều thất bại.
 
-## Cài đặt trên Vercel
-1. Giải nén và đưa nội dung thư mục `edumind-ict-onl-main` lên đúng repository GitHub đang kết nối với Vercel (hoặc cập nhật các tệp đã sửa).
-2. Trong Vercel: Project → Settings → Environment Variables.
-3. Kiểm tra biến `GEMINI_API_KEY` có tồn tại, đúng giá trị API key của Google AI Studio và được bật cho Production. Không gửi API key cho người khác.
-4. Nếu sửa/thêm biến môi trường, cần tạo deployment mới (Redeploy) để biến có hiệu lực.
-5. Deploy xong, mở `https://TEN-MIEN-CUA-THAY/api/health`. Kết quả đúng phải là JSON có `status: "connected"`.
-6. Thử lại chức năng Tạo câu hỏi AI. Nếu vẫn lỗi, vào Vercel → Project → Deployments → chọn deployment mới nhất → Functions/Logs, xem lỗi của `api/index.ts`.
+## Các thay đổi đã sửa trong bản nén này
+- Đổi model mặc định sang **`gemini-2.5-flash`** (model chính) và **`gemini-2.5-flash-lite`** / **`gemini-2.0-flash`** (model dự phòng tự động chuyển đổi khi có sự cố).
+- Tự động làm sạch khoảng trắng / dấu ngoặc kép thừa trong `GEMINI_API_KEY` khi đọc từ Vercel Environment Variables, tăng timeout lên 45 giây.
+- Bổ sung kiểm tra cấu hình AI trực tiếp tại đường dẫn `/api/health` (`aiConfigured: true/false`, `aiPrimaryModel`).
 
-## Lưu ý chẩn đoán
-- Nếu `/api/health` không trả JSON `status: connected`, lỗi nằm ở định tuyến hoặc khởi chạy Vercel Function; cần xem Runtime Logs.
-- Nếu `/api/health` hoạt động nhưng tạo câu hỏi báo thiếu `GEMINI_API_KEY`, cần cấu hình biến môi trường.
-- Nếu API trả lỗi 401/403, kiểm tra API key và quyền truy cập.
-- Nếu API trả lỗi 429, đã chạm giới hạn/quota của Google Gemini.
-- Không đưa `GEMINI_API_KEY` vào file `.env` rồi commit lên GitHub.
-
-Bản vá cấu hình thời gian hàm không thể tự tạo hoặc khôi phục API key, và không thể xác nhận deployment Vercel từ mã nguồn offline.
+## Các bước cập nhật lên Vercel (Bắt buộc)
+1. Giải nén file này và đẩy toàn bộ nội dung thư mục `edumind-ict-onl-main` lên repository GitHub đang liên kết với Vercel (`tailieuthcsNghiaTrung/edumind-ict-online`).
+2. Vào **Vercel Dashboard → Project → Settings → Environment Variables**:
+   - Kiểm tra biến `GEMINI_API_KEY`: đảm bảo đang bật cho **Production** (và Preview).
+   - **Quan trọng:** Nếu trước đây thầy có thêm biến `GEMINI_MODEL` hoặc `GEMINI_FALLBACK_MODEL` với giá trị cũ, hãy **xóa bỏ** chúng (hoặc sửa thành `gemini-2.5-flash` và `gemini-2.5-flash-lite`).
+3. Vào tab **Deployments**, chọn bản deploy mới nhất → bấm dấu `...` → **Redeploy** (bỏ chọn *Use existing Build Cache* nếu cần).
+4. Sau khi deploy xong, mở trình duyệt vào: `https://edumind-tinhoc.vercel.app/api/health`
+   - Nếu thấy `"status": "connected"` và `"aiConfigured": true` là hệ thống đã sẵn sàng.
