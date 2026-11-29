@@ -10,8 +10,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
 // Model IDs can be overridden in Vercel Project Settings > Environment Variables.
-const GEMINI_PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
+const GEMINI_PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
 
 // ==================== UPSTASH REDIS (VERCEL STORAGE) CONFIG ====================
 // Tự động nhận biến môi trường từ Vercel Storage (Upstash Redis / Vercel KV)
@@ -326,14 +326,17 @@ function validatePassword(p: string): string | null {
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
+  const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 45000,
+      timeout: 35000,
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
   });
 }
@@ -689,14 +692,9 @@ const verifyRoleLogin = (
 };
 
 app.get('/api/health', (_req, res) => {
-  const rawKey = (process.env.GEMINI_API_KEY || '').trim();
-  const hasGeminiKey = Boolean(rawKey && rawKey !== 'MY_GEMINI_API_KEY');
   res.json({
     status: 'connected',
     service: 'EduMind ICT Online',
-    aiConfigured: hasGeminiKey,
-    aiPrimaryModel: GEMINI_PRIMARY_MODEL,
-    aiFallbackModel: GEMINI_FALLBACK_MODEL,
     storage: isRedisEnabled ? 'upstash-redis' : 'local-file',
     persistent: isRedisEnabled,
     timestamp: new Date().toISOString(),
@@ -1705,30 +1703,26 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
     ].join('\n');
 
     let response;
-    const assistantModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
-    );
-    let lastAssistantErr: unknown = null;
-    for (let i = 0; i < assistantModels.length; i++) {
-      const mName = assistantModels[i];
-      try {
-        response = await ai.models.generateContent({
-          model: mName,
-          contents: trimmedHistory,
-          config: { systemInstruction },
-        });
-        break;
-      } catch (attemptErr) {
-        lastAssistantErr = attemptErr;
-        const attemptMsg = sanitizeErrorSnippet(attemptErr);
-        console.warn(`Assistant model ${mName} failed:`, attemptMsg);
-        if (attemptMsg.includes('403') || attemptMsg.includes('API_KEY_INVALID') || attemptMsg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
-        }
-      }
-    }
-    if (!response) {
-      throw lastAssistantErr ?? new Error('503 UNAVAILABLE');
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_PRIMARY_MODEL,
+        contents: trimmedHistory,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+    } catch (primaryErr) {
+      const primaryMsg = sanitizeErrorSnippet(primaryErr);
+      // Only try another model when the configured model ID is unavailable.
+      // Retrying quota/overload errors creates more traffic and worsens the outage.
+      if (!isModelNotFoundError(primaryMsg)) throw primaryErr;
+      console.warn(`Assistant model ${GEMINI_PRIMARY_MODEL} not found; trying ${GEMINI_FALLBACK_MODEL}.`);
+      response = await ai.models.generateContent({
+        model: GEMINI_FALLBACK_MODEL,
+        contents: trimmedHistory,
+        config: { systemInstruction },
+      });
     }
 
     const reply = response.text?.trim();
@@ -2001,6 +1995,9 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
         model: modelName,
         contents: promptText,
         config: {
+          ...(modelName === GEMINI_PRIMARY_MODEL
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
           responseMimeType: 'application/json',
           responseSchema: questionResponseSchema,
         },
@@ -2008,9 +2005,7 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
 
     let response: Awaited<ReturnType<typeof requestAi>> | null = null;
     let lastErr: unknown = null;
-    const attemptModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
-    );
+    const attemptModels = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL];
 
     for (let i = 0; i < attemptModels.length; i++) {
       const modelName = attemptModels[i];
@@ -2021,9 +2016,9 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
         lastErr = attemptErr;
         const msg = sanitizeErrorSnippet(attemptErr);
         console.warn(`Generate Questions model ${modelName} failed:`, msg);
-        if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
-        }
+        // Do not retry 429/503: a second call usually receives the same overload.
+        if (i === 0 && isModelNotFoundError(msg)) continue;
+        throw attemptErr;
       }
     }
 
@@ -2142,13 +2137,6 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
     if (message.includes('429') || message.includes('RESOURCE_EXHAUSTED')) {
       res.status(429).json({
         error: 'Hệ thống AI đang bận trong phút này. Vui lòng đợi vài giây rồi thử lại.',
-        detail: message,
-      });
-      return;
-    }
-    if (isModelNotFoundError(message)) {
-      res.status(502).json({
-        error: `Model AI chưa khả dụng (${message}). Hãy kiểm tra biến GEMINI_MODEL trên Vercel (nên dùng gemini-2.5-flash).`,
         detail: message,
       });
       return;
