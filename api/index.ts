@@ -9,9 +9,14 @@ const PROJECT_ROOT = process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Model IDs can be overridden in Vercel Project Settings > Environment Variables.
-const GEMINI_PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
+// ==================== MULTI-PROVIDER AI CONFIG (GEMINI + GROQ + OPENROUTER) ====================
+// Hỗ trợ đa nhà cung cấp AI miễn phí: ưu tiên Gemini, tự động chuyển sang Groq / OpenRouter nếu Gemini quá tải hoặc chưa khả dụng.
+const cleanEnvVal = (v?: string) => (v || '').trim().replace(/^["']|["']$/g, '');
+
+const GEMINI_PRIMARY_MODEL = cleanEnvVal(process.env.GEMINI_MODEL) || 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODEL = cleanEnvVal(process.env.GEMINI_FALLBACK_MODEL) || 'gemini-3.5-flash-lite';
+const GROQ_MODEL = cleanEnvVal(process.env.GROQ_MODEL) || 'llama-3.3-70b-versatile';
+const OPENROUTER_MODEL = cleanEnvVal(process.env.OPENROUTER_MODEL) || 'google/gemini-2.0-flash-exp:free';
 
 // ==================== UPSTASH REDIS (VERCEL STORAGE) CONFIG ====================
 // Tự động nhận biến môi trường từ Vercel Storage (Upstash Redis / Vercel KV)
@@ -325,17 +330,203 @@ function validatePassword(p: string): string | null {
   return null;
 }
 
+function getGeminiApiKey(): string {
+  const k = cleanEnvVal(process.env.GEMINI_API_KEY);
+  return k && k !== 'MY_GEMINI_API_KEY' ? k : '';
+}
+
+function getGroqApiKey(): string {
+  const k = cleanEnvVal(process.env.GROQ_API_KEY);
+  return k && k !== 'MY_GROQ_API_KEY' ? k : '';
+}
+
+function getOpenRouterApiKey(): string {
+  const k = cleanEnvVal(process.env.OPENROUTER_API_KEY);
+  return k && k !== 'MY_OPENROUTER_API_KEY' ? k : '';
+}
+
+function getOpenAiApiKey(): string {
+  const k = cleanEnvVal(process.env.OPENAI_API_KEY);
+  return k && k !== 'MY_OPENAI_API_KEY' ? k : '';
+}
+
+function hasAnyAiKey(): boolean {
+  return Boolean(
+    getGeminiApiKey() ||
+      getGroqApiKey() ||
+      getOpenRouterApiKey() ||
+      getOpenAiApiKey()
+  );
+}
+
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 45000,
+      timeout: 40000,
     },
   });
+}
+
+async function callOpenAiCompatibleChat(params: {
+  endpoint: string;
+  apiKey: string;
+  model: string;
+  messages: { role: 'system' | 'user' | 'assistant'; content: string }[];
+  jsonMode?: boolean;
+  extraHeaders?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 35000);
+  try {
+    const resp = await fetch(params.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.apiKey}`,
+        'Content-Type': 'application/json',
+        ...(params.extraHeaders ?? {}),
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: params.model,
+        messages: params.messages,
+        temperature: 0.5,
+        ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      }),
+    });
+    const raw = await resp.text();
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}: ${raw.slice(0, 220)}`);
+    }
+    const parsed = JSON.parse(raw) as {
+      choices?: { message?: { content?: string } }[];
+    };
+    const text = parsed.choices?.[0]?.message?.content?.trim() || '';
+    if (!text) {
+      throw new Error('Empty response from OpenAI-compatible provider');
+    }
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function generateUnifiedText(params: {
+  systemInstruction: string;
+  history: { role: 'user' | 'model'; text: string }[];
+}): Promise<{ text: string; provider: string }> {
+  const errors: string[] = [];
+
+  // 1. Try Google Gemini (multi-model fallback)
+  const gemini = getGeminiClient();
+  if (gemini) {
+    const models = Array.from(
+      new Set(
+        [
+          GEMINI_PRIMARY_MODEL,
+          GEMINI_FALLBACK_MODEL,
+          'gemini-3.8-flash',
+          'gemini-3.5-flash-lite',
+          'gemini-3.6-flash',
+          'gemini-4-hydrogen',
+          'gemini-3.1-flash-lite',
+        ].filter(Boolean)
+      )
+    );
+    const contents = params.history.map((m) => ({
+      role: m.role === 'model' ? 'model' : 'user',
+      parts: [{ text: m.text }],
+    }));
+    for (const mName of models) {
+      try {
+        const res = await gemini.models.generateContent({
+          model: mName,
+          contents,
+          config: { systemInstruction: params.systemInstruction },
+        });
+        const reply = res.text?.trim();
+        if (reply) return { text: reply, provider: `gemini:${mName}` };
+      } catch (err) {
+        errors.push(`Gemini(${mName}): ${sanitizeErrorSnippet(err)}`);
+      }
+    }
+  }
+
+  // 2. Fallback to Groq (Free tier ultra-fast Llama 3.3 70B)
+  const groqKey = getGroqApiKey();
+  if (groqKey) {
+    try {
+      const text = await callOpenAiCompatibleChat({
+        endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey: groqKey,
+        model: GROQ_MODEL,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          ...params.history.map((m) => ({
+            role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
+            content: m.text,
+          })),
+        ],
+      });
+      return { text, provider: `groq:${GROQ_MODEL}` };
+    } catch (err) {
+      errors.push(`Groq: ${sanitizeErrorSnippet(err)}`);
+    }
+  }
+
+  // 3. Fallback to OpenRouter (Free models)
+  const orKey = getOpenRouterApiKey();
+  if (orKey) {
+    try {
+      const text = await callOpenAiCompatibleChat({
+        endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+        apiKey: orKey,
+        model: OPENROUTER_MODEL,
+        extraHeaders: {
+          'HTTP-Referer': 'https://edumind-tinhoc.vercel.app',
+          'X-Title': 'EduMind ICT Online',
+        },
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          ...params.history.map((m) => ({
+            role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
+            content: m.text,
+          })),
+        ],
+      });
+      return { text, provider: `openrouter:${OPENROUTER_MODEL}` };
+    } catch (err) {
+      errors.push(`OpenRouter: ${sanitizeErrorSnippet(err)}`);
+    }
+  }
+
+  // 4. Fallback to OpenAI (ChatGPT) if configured
+  const oaiKey = getOpenAiApiKey();
+  if (oaiKey) {
+    const oaiModel = cleanEnvVal(process.env.OPENAI_MODEL) || 'gpt-4o-mini';
+    try {
+      const text = await callOpenAiCompatibleChat({
+        endpoint: 'https://api.openai.com/v1/chat/completions',
+        apiKey: oaiKey,
+        model: oaiModel,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          ...params.history.map((m) => ({
+            role: (m.role === 'model' ? 'assistant' : 'user') as 'user' | 'assistant',
+            content: m.text,
+          })),
+        ],
+      });
+      return { text, provider: `openai:${oaiModel}` };
+    } catch (err) {
+      errors.push(`OpenAI: ${sanitizeErrorSnippet(err)}`);
+    }
+  }
+
+  throw new Error(errors.join(' | ') || 'NO_AI_PROVIDER_AVAILABLE');
 }
 
 function sanitizeErrorSnippet(err: unknown): string {
@@ -689,14 +880,21 @@ const verifyRoleLogin = (
 };
 
 app.get('/api/health', (_req, res) => {
-  const rawKey = (process.env.GEMINI_API_KEY || '').trim();
-  const hasGeminiKey = Boolean(rawKey && rawKey !== 'MY_GEMINI_API_KEY');
+  const providers = {
+    gemini: Boolean(getGeminiApiKey()),
+    groq: Boolean(getGroqApiKey()),
+    openrouter: Boolean(getOpenRouterApiKey()),
+    openai: Boolean(getOpenAiApiKey()),
+  };
   res.json({
     status: 'connected',
     service: 'EduMind ICT Online',
-    aiConfigured: hasGeminiKey,
+    aiConfigured: hasAnyAiKey(),
+    providers,
     aiPrimaryModel: GEMINI_PRIMARY_MODEL,
     aiFallbackModel: GEMINI_FALLBACK_MODEL,
+    groqModel: GROQ_MODEL,
+    openrouterModel: OPENROUTER_MODEL,
     storage: isRedisEnabled ? 'upstash-redis' : 'local-file',
     persistent: isRedisEnabled,
     timestamp: new Date().toISOString(),
@@ -1676,18 +1874,17 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    if (!hasAnyAiKey()) {
       res.status(503).json({
         error:
-          'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra mục Settings > Secrets để kích hoạt Trợ lý học tập.',
+          'Chưa cấu hình khóa API AI (GEMINI_API_KEY hoặc GROQ_API_KEY) trên Vercel Environment Variables.',
       });
       return;
     }
 
     const trimmedHistory = messages.slice(-10).map((m) => ({
-      role: m.role === 'model' ? 'model' : 'user',
-      parts: [{ text: String(m.text ?? '').slice(0, 2000) }],
+      role: (m.role === 'model' ? 'model' : 'user') as 'user' | 'model',
+      text: String(m.text ?? '').slice(0, 2000),
     }));
 
     const studentHint = body.userName
@@ -1704,42 +1901,12 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
       '- Giữ câu trả lời súc tích khoảng 120–250 từ trừ khi học sinh yêu cầu giải thích chi tiết hơn.',
     ].join('\n');
 
-    let response;
-    const assistantModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
-    );
-    let lastAssistantErr: unknown = null;
-    for (let i = 0; i < assistantModels.length; i++) {
-      const mName = assistantModels[i];
-      try {
-        response = await ai.models.generateContent({
-          model: mName,
-          contents: trimmedHistory,
-          config: { systemInstruction },
-        });
-        break;
-      } catch (attemptErr) {
-        lastAssistantErr = attemptErr;
-        const attemptMsg = sanitizeErrorSnippet(attemptErr);
-        console.warn(`Assistant model ${mName} failed:`, attemptMsg);
-        if (attemptMsg.includes('403') || attemptMsg.includes('API_KEY_INVALID') || attemptMsg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
-        }
-      }
-    }
-    if (!response) {
-      throw lastAssistantErr ?? new Error('503 UNAVAILABLE');
-    }
+    const { text: reply, provider } = await generateUnifiedText({
+      systemInstruction,
+      history: trimmedHistory,
+    });
 
-    const reply = response.text?.trim();
-    if (!reply) {
-      res.status(502).json({
-        error: 'Trợ lý chưa tạo được phản hồi phù hợp. Vui lòng thử đặt lại câu hỏi.',
-      });
-      return;
-    }
-
-    res.json({ reply });
+    res.json({ reply, provider });
   } catch (err: unknown) {
     const message = sanitizeErrorSnippet(err);
     console.error('Assistant API error:', message);
@@ -1912,11 +2079,10 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
           .slice(0, 16)
       : [];
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    if (!hasAnyAiKey()) {
       res.status(503).json({
         error:
-          'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra mục Settings > Secrets.',
+          'Chưa cấu hình khóa API AI (GEMINI_API_KEY hoặc GROQ_API_KEY) trên Vercel Environment Variables.',
       });
       return;
     }
@@ -1996,42 +2162,140 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
       },
     };
 
-    const requestAi = async (modelName: string) =>
-      ai.models.generateContent({
-        model: modelName,
-        contents: promptText,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: questionResponseSchema,
-        },
-      });
+    let rawResponseText = '';
+    let usedProvider = '';
+    const providerErrors: string[] = [];
 
-    let response: Awaited<ReturnType<typeof requestAi>> | null = null;
-    let lastErr: unknown = null;
-    const attemptModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
-    );
-
-    for (let i = 0; i < attemptModels.length; i++) {
-      const modelName = attemptModels[i];
-      try {
-        response = await requestAi(modelName);
-        break;
-      } catch (attemptErr) {
-        lastErr = attemptErr;
-        const msg = sanitizeErrorSnippet(attemptErr);
-        console.warn(`Generate Questions model ${modelName} failed:`, msg);
-        if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
+    // 1. Try Gemini first if configured
+    const ai = getGeminiClient();
+    if (ai) {
+      const attemptModels = Array.from(
+        new Set(
+          [
+            GEMINI_PRIMARY_MODEL,
+            GEMINI_FALLBACK_MODEL,
+            'gemini-3.8-flash',
+            'gemini-3.5-flash-lite',
+            'gemini-3.6-flash',
+            'gemini-4-hydrogen',
+            'gemini-3.1-flash-lite',
+          ].filter(Boolean)
+        )
+      );
+      for (const modelName of attemptModels) {
+        try {
+          const response = await ai.models.generateContent({
+            model: modelName,
+            contents: promptText,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: questionResponseSchema,
+            },
+          });
+          if (response.text?.trim()) {
+            rawResponseText = response.text;
+            usedProvider = `gemini:${modelName}`;
+            break;
+          }
+        } catch (attemptErr) {
+          const msg = sanitizeErrorSnippet(attemptErr);
+          console.warn(`Generate Questions Gemini(${modelName}) failed:`, msg);
+          providerErrors.push(`Gemini(${modelName}): ${msg}`);
         }
       }
     }
 
-    if (!response) {
-      throw lastErr ?? new Error('503 UNAVAILABLE');
+    const jsonSchemaPrompt = [
+      promptText,
+      '',
+      'BẮT BUỘC CHỈ TRẢ VỀ JSON HỢP LỆ (không giải thích ngoài JSON) theo cấu trúc đối tượng sau:',
+      '{"questions":[{"topic":"Tên bài học","difficulty":"easy|medium|hard","prompt":"Nội dung câu hỏi","options":["Đáp án 1","Đáp án 2","Đáp án 3","Đáp án 4"],"correctIndex":0,"explanation":"Giải thích ngắn gọn"}]}',
+    ].join('\n');
+
+    // 2. Fallback to Groq (Free tier - siêu nhanh, ổn định)
+    if (!rawResponseText && getGroqApiKey()) {
+      try {
+        rawResponseText = await callOpenAiCompatibleChat({
+          endpoint: 'https://api.groq.com/openai/v1/chat/completions',
+          apiKey: getGroqApiKey(),
+          model: GROQ_MODEL,
+          jsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Bạn là chuyên gia biên soạn đề thi Tin học THCS chuẩn chương trình GDPT 2018 Việt Nam. Luôn trả về JSON hợp lệ.',
+            },
+            { role: 'user', content: jsonSchemaPrompt },
+          ],
+        });
+        usedProvider = `groq:${GROQ_MODEL}`;
+      } catch (err) {
+        const msg = sanitizeErrorSnippet(err);
+        console.warn('Generate Questions Groq failed:', msg);
+        providerErrors.push(`Groq: ${msg}`);
+      }
     }
 
-    const rawText = (response.text ?? '[]')
+    // 3. Fallback to OpenRouter (Free tier)
+    if (!rawResponseText && getOpenRouterApiKey()) {
+      try {
+        rawResponseText = await callOpenAiCompatibleChat({
+          endpoint: 'https://openrouter.ai/api/v1/chat/completions',
+          apiKey: getOpenRouterApiKey(),
+          model: OPENROUTER_MODEL,
+          extraHeaders: {
+            'HTTP-Referer': 'https://edumind-tinhoc.vercel.app',
+            'X-Title': 'EduMind ICT Online',
+          },
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Bạn là chuyên gia biên soạn đề thi Tin học THCS chuẩn chương trình GDPT 2018 Việt Nam. Chỉ trả về JSON mảng hoặc đối tượng questions hợp lệ.',
+            },
+            { role: 'user', content: jsonSchemaPrompt },
+          ],
+        });
+        usedProvider = `openrouter:${OPENROUTER_MODEL}`;
+      } catch (err) {
+        const msg = sanitizeErrorSnippet(err);
+        console.warn('Generate Questions OpenRouter failed:', msg);
+        providerErrors.push(`OpenRouter: ${msg}`);
+      }
+    }
+
+    // 4. Fallback to OpenAI (ChatGPT) if configured
+    if (!rawResponseText && getOpenAiApiKey()) {
+      const oaiModel = cleanEnvVal(process.env.OPENAI_MODEL) || 'gpt-4o-mini';
+      try {
+        rawResponseText = await callOpenAiCompatibleChat({
+          endpoint: 'https://api.openai.com/v1/chat/completions',
+          apiKey: getOpenAiApiKey(),
+          model: oaiModel,
+          jsonMode: true,
+          messages: [
+            {
+              role: 'system',
+              content:
+                'Bạn là chuyên gia biên soạn đề thi Tin học THCS chuẩn chương trình GDPT 2018 Việt Nam. Luôn trả về JSON hợp lệ.',
+            },
+            { role: 'user', content: jsonSchemaPrompt },
+          ],
+        });
+        usedProvider = `openai:${oaiModel}`;
+      } catch (err) {
+        const msg = sanitizeErrorSnippet(err);
+        console.warn('Generate Questions OpenAI failed:', msg);
+        providerErrors.push(`OpenAI: ${msg}`);
+      }
+    }
+
+    if (!rawResponseText) {
+      throw new Error(providerErrors.join(' | ') || '503 UNAVAILABLE');
+    }
+
+    const rawText = (rawResponseText || '[]')
       .trim()
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -2127,7 +2391,7 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
       return;
     }
 
-    res.json({ questions: cleaned });
+    res.json({ questions: cleaned, provider: usedProvider });
   } catch (err: unknown) {
     const message = sanitizeErrorSnippet(err);
     console.error('Generate Questions API error:', message);
@@ -2148,7 +2412,7 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
     }
     if (isModelNotFoundError(message)) {
       res.status(502).json({
-        error: `Model AI chưa khả dụng (${message}). Hãy kiểm tra biến GEMINI_MODEL trên Vercel (nên dùng gemini-2.5-flash).`,
+        error: `Model AI chưa khả dụng (${message}). Hãy thêm GROQ_API_KEY miễn phí vào Vercel hoặc kiểm tra GEMINI_API_KEY.`,
         detail: message,
       });
       return;
@@ -2162,14 +2426,13 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
       message.includes('ETIMEDOUT')
     ) {
       res.status(503).json({
-        error:
-          'Máy chủ AI đang tạm thời quá tải lưu lượng truy cập. Vui lòng chờ 5–10 giây rồi bấm Tạo câu hỏi lại (hoặc chọn tạo 5 câu trước).',
+        error: `Máy chủ AI đang tạm bận (${message}). Vui lòng chờ 5 giây rồi thử lại.`,
         detail: message,
       });
       return;
     }
     res.status(500).json({
-      error: 'Không thể tạo câu hỏi lúc này. Vui lòng thử lại sau.',
+      error: `Không thể tạo câu hỏi lúc này (${message}).`,
       detail: message,
     });
   }

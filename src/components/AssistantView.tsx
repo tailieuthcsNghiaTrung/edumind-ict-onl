@@ -137,7 +137,7 @@ export default function AssistantView({
 
       if (!res.ok || !data.reply) {
         setErrorMsg(
-          data.error ?? 'Trợ lý học tập đang tạm bận. Vui lòng thử lại sau ít phút.'
+          data.error ?? `Trợ lý học tập phản hồi lỗi ${res.status}. Vui lòng thử lại sau ít giây.`
         );
         return;
       }

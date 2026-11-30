@@ -128,7 +128,7 @@ export default function AiQuestionGeneratorModal({
       if (!res.ok || !data.questions || data.questions.length === 0) {
         setErrorMsg(
           data.error ??
-            'Chưa thể tạo câu hỏi từ AI ngay lúc này. Vui lòng thử bấm tạo lại.'
+            `Máy chủ AI phản hồi mã lỗi ${res.status}. Vui lòng thử bấm tạo lại.`
         );
         return;
       }
@@ -146,7 +146,10 @@ export default function AiQuestionGeneratorModal({
           'Yêu cầu tạo câu hỏi mất quá nhiều thời gian. Hãy thử chọn 5 câu hoặc bấm tạo lại.'
         );
       } else {
-        setErrorMsg('Không thể kết nối máy chủ tạo câu hỏi AI. Vui lòng thử lại.');
+        const detail = err instanceof Error ? err.message : '';
+        setErrorMsg(
+          `Không thể kết nối máy chủ tạo câu hỏi AI${detail ? ` (${detail})` : ''}. Vui lòng thử lại.`
+        );
       }
     } finally {
       window.clearTimeout(timeoutId);
