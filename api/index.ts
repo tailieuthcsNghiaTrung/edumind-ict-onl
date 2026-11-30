@@ -1706,7 +1706,7 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
 
     let response;
     const assistantModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
+      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.5-flash'].filter(Boolean))
     );
     let lastAssistantErr: unknown = null;
     for (let i = 0; i < assistantModels.length; i++) {
@@ -2009,7 +2009,7 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
     let response: Awaited<ReturnType<typeof requestAi>> | null = null;
     let lastErr: unknown = null;
     const attemptModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.0-flash'].filter(Boolean))
+      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.5-flash'].filter(Boolean))
     );
 
     for (let i = 0; i < attemptModels.length; i++) {
