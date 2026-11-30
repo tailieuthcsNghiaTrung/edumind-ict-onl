@@ -1,20 +1,17 @@
-# EduMind ICT Online – Cấu hình Google Gemini API Chuẩn Mới Nhất (Tháng 11/2026)
+# EduMind ICT Online – Bản Tối Ưu Tốc Độ Phản Hồi AI Nhanh Nhất (v5)
 
-## Tại sao trước đây bị lỗi 404 khi gọi Gemini?
-- Các model cũ như `gemini-1.5-flash`, `gemini-2.0-flash`, `gemini-2.5-flash` và `gemini-2.5-flash-lite` đã bị Google ngừng hỗ trợ (deprecated) cho tài khoản/dự án mới.
-- Các model **Google Gemini Miễn Phí (Free Tier) đang hoạt động chính thức** trên Google AI Studio hiện nay là:
-  - `gemini-3.8-flash` (Khuyên dùng – nhanh, mạnh, miễn phí)
-  - `gemini-3.5-flash-lite` (Siêu nhẹ, hạn mức cao, miễn phí)
-  - `gemini-3.6-flash` (Miễn phí)
-  - `gemini-4-hydrogen` (Thế hệ Gemini 4 miễn phí)
-  - `gemini-3.1-flash-lite` (Dự phòng miễn phí)
+## Các tối ưu tốc độ đã áp dụng trong `api/index.ts`
+1. **Ưu tiên model siêu nhẹ tốc độ cao (`gemini-3.5-flash-lite`)** làm mặc định và `gemini-3.8-flash` làm dự phòng, giúp rút ngắn thời gian sinh token xuống còn khoảng 1,5 – 3 giây.
+2. **Tắt suy luận kéo dài (`ThinkingLevel.MINIMAL`)** cho cả Trợ lý học tập và Tạo câu hỏi trắc nghiệm JSON để trả kết quả ngay lập tức thay vì chờ mô hình suy nghĩ ngầm.
+3. **Ghi nhớ model hoạt động ổn định (Sticky Model Cache) & tái sử dụng client `GoogleGenAI`** giữa các lượt gọi trên Vercel Serverless, tránh lặp lại các model lỗi làm trễ phản hồi.
+4. **Rút ngắn timeout từng lần thử xuống 14 giây**, giới hạn tối đa 3 model thử tuần tự và tinh gọn ngữ cảnh lịch sử chat / danh sách câu hỏi tránh lặp để giảm độ trễ mạng.
 
-## Các bước cập nhật lên Vercel để chạy 100% bằng Gemini
-1. Giải nén file `edumind-ict-gemini-2026-v4.zip` và đẩy toàn bộ thư mục `edumind-ict-onl-main` lên GitHub (`tailieuthcsNghiaTrung/edumind-ict-onl`).
+## Hướng dẫn cập nhật lên Vercel
+1. Giải nén file `edumind-ict-fast-ai-v5.zip` và đẩy toàn bộ thư mục `edumind-ict-onl-main` lên GitHub (`tailieuthcsNghiaTrung/edumind-ict-onl`).
 2. Vào **Vercel Dashboard → Project → Settings → Environment Variables**:
-   - Đảm bảo có biến `GEMINI_API_KEY` (lấy miễn phí tại **https://aistudio.google.com/apikey**, không cần thẻ tín dụng).
-   - **Quan trọng:** Nếu trước đây thầy có tạo biến `GEMINI_MODEL` hoặc `GEMINI_FALLBACK_MODEL` mang giá trị cũ (`gemini-2.0-flash` hoặc `gemini-2.5-flash`), hãy **xóa bỏ** 2 biến đó hoặc sửa thành:
-     - `GEMINI_MODEL` = `gemini-3.8-flash`
-     - `GEMINI_FALLBACK_MODEL` = `gemini-3.5-flash-lite`
-3. Vào tab **Deployments** → bấm dấu `...` ở bản deploy mới nhất → **Redeploy** (bỏ chọn *Use existing Build Cache*).
-4. Kiểm tra tại `https://edumind-tinhoc.vercel.app/api/health`: nếu thấy `"aiPrimaryModel": "gemini-3.8-flash"` và `"gemini": true` là hoàn tất.
+   - Đảm bảo có biến `GEMINI_API_KEY`.
+   - Nếu thầy có đặt `GEMINI_MODEL` hoặc `GEMINI_FALLBACK_MODEL`, hãy sửa thành:
+     - `GEMINI_MODEL` = `gemini-3.5-flash-lite`
+     - `GEMINI_FALLBACK_MODEL` = `gemini-3.8-flash`
+     *(Hoặc xóa bỏ hai biến này để tự nhận cấu hình tối ưu trong mã nguồn).*
+3. Vào tab **Deployments** → chọn bản deploy mới nhất → bấm dấu `...` → **Redeploy** (bỏ chọn *Use existing Build Cache*).

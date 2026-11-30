@@ -13,8 +13,8 @@ const isProduction = process.env.NODE_ENV === 'production';
 // Hỗ trợ đa nhà cung cấp AI miễn phí: ưu tiên Gemini, tự động chuyển sang Groq / OpenRouter nếu Gemini quá tải hoặc chưa khả dụng.
 const cleanEnvVal = (v?: string) => (v || '').trim().replace(/^["']|["']$/g, '');
 
-const GEMINI_PRIMARY_MODEL = cleanEnvVal(process.env.GEMINI_MODEL) || 'gemini-3.8-flash';
-const GEMINI_FALLBACK_MODEL = cleanEnvVal(process.env.GEMINI_FALLBACK_MODEL) || 'gemini-3.5-flash-lite';
+const GEMINI_PRIMARY_MODEL = cleanEnvVal(process.env.GEMINI_MODEL) || 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODEL = cleanEnvVal(process.env.GEMINI_FALLBACK_MODEL) || 'gemini-3.8-flash';
 const GROQ_MODEL = cleanEnvVal(process.env.GROQ_MODEL) || 'llama-3.3-70b-versatile';
 const OPENROUTER_MODEL = cleanEnvVal(process.env.OPENROUTER_MODEL) || 'google/gemini-2.0-flash-exp:free';
 
@@ -359,15 +359,37 @@ function hasAnyAiKey(): boolean {
   );
 }
 
+let cachedGeminiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+let lastWorkingGeminiModel: string | null = null;
+
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
-  return new GoogleGenAI({
+  if (cachedGeminiClient && cachedGeminiClient.apiKey === apiKey) {
+    return cachedGeminiClient.client;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 40000,
+      timeout: 14000,
     },
   });
+  cachedGeminiClient = { apiKey, client };
+  return client;
+}
+
+function getOrderedGeminiModels(): string[] {
+  return Array.from(
+    new Set(
+      [
+        lastWorkingGeminiModel,
+        GEMINI_PRIMARY_MODEL,
+        GEMINI_FALLBACK_MODEL,
+        'gemini-3.5-flash-lite',
+        'gemini-3.8-flash',
+      ].filter((m): m is string => Boolean(m))
+    )
+  ).slice(0, 3);
 }
 
 async function callOpenAiCompatibleChat(params: {
@@ -420,22 +442,10 @@ async function generateUnifiedText(params: {
 }): Promise<{ text: string; provider: string }> {
   const errors: string[] = [];
 
-  // 1. Try Google Gemini (multi-model fallback)
+  // 1. Try Google Gemini (tối đa 3 model tốc độ cao, tắt thinking thừa, ghi nhớ model hoạt động)
   const gemini = getGeminiClient();
   if (gemini) {
-    const models = Array.from(
-      new Set(
-        [
-          GEMINI_PRIMARY_MODEL,
-          GEMINI_FALLBACK_MODEL,
-          'gemini-3.8-flash',
-          'gemini-3.5-flash-lite',
-          'gemini-3.6-flash',
-          'gemini-4-hydrogen',
-          'gemini-3.1-flash-lite',
-        ].filter(Boolean)
-      )
-    );
+    const models = getOrderedGeminiModels();
     const contents = params.history.map((m) => ({
       role: m.role === 'model' ? 'model' : 'user',
       parts: [{ text: m.text }],
@@ -445,12 +455,24 @@ async function generateUnifiedText(params: {
         const res = await gemini.models.generateContent({
           model: mName,
           contents,
-          config: { systemInstruction: params.systemInstruction },
+          config: {
+            systemInstruction: params.systemInstruction,
+            temperature: 0.4,
+            maxOutputTokens: 550,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
         });
         const reply = res.text?.trim();
-        if (reply) return { text: reply, provider: `gemini:${mName}` };
+        if (reply) {
+          lastWorkingGeminiModel = mName;
+          return { text: reply, provider: `gemini:${mName}` };
+        }
       } catch (err) {
-        errors.push(`Gemini(${mName}): ${sanitizeErrorSnippet(err)}`);
+        const msg = sanitizeErrorSnippet(err);
+        errors.push(`Gemini(${mName}): ${msg}`);
+        if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+          break;
+        }
       }
     }
   }
@@ -1882,7 +1904,7 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
       return;
     }
 
-    const trimmedHistory = messages.slice(-10).map((m) => ({
+    const trimmedHistory = messages.slice(-6).map((m) => ({
       role: (m.role === 'model' ? 'model' : 'user') as 'user' | 'model',
       text: String(m.text ?? '').slice(0, 2000),
     }));
@@ -2076,7 +2098,7 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
       ? body.existingPrompts
           .map((p) => String(p ?? '').trim().slice(0, 90))
           .filter(Boolean)
-          .slice(0, 16)
+          .slice(0, 8)
       : [];
 
     if (!hasAnyAiKey()) {
@@ -2166,28 +2188,20 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
     let usedProvider = '';
     const providerErrors: string[] = [];
 
-    // 1. Try Gemini first if configured
+    // 1. Try Gemini first (tối đa 3 model tốc độ cao, tắt thinking thừa, ghi nhớ model hoạt động)
     const ai = getGeminiClient();
     if (ai) {
-      const attemptModels = Array.from(
-        new Set(
-          [
-            GEMINI_PRIMARY_MODEL,
-            GEMINI_FALLBACK_MODEL,
-            'gemini-3.8-flash',
-            'gemini-3.5-flash-lite',
-            'gemini-3.6-flash',
-            'gemini-4-hydrogen',
-            'gemini-3.1-flash-lite',
-          ].filter(Boolean)
-        )
-      );
+      const attemptModels = getOrderedGeminiModels();
+      const maxTokens = Math.min(2600, Math.max(850, count * 175));
       for (const modelName of attemptModels) {
         try {
           const response = await ai.models.generateContent({
             model: modelName,
             contents: promptText,
             config: {
+              temperature: 0.45,
+              maxOutputTokens: maxTokens,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
               responseMimeType: 'application/json',
               responseSchema: questionResponseSchema,
             },
@@ -2195,12 +2209,16 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
           if (response.text?.trim()) {
             rawResponseText = response.text;
             usedProvider = `gemini:${modelName}`;
+            lastWorkingGeminiModel = modelName;
             break;
           }
         } catch (attemptErr) {
           const msg = sanitizeErrorSnippet(attemptErr);
           console.warn(`Generate Questions Gemini(${modelName}) failed:`, msg);
           providerErrors.push(`Gemini(${modelName}): ${msg}`);
+          if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+            break;
+          }
         }
       }
     }
