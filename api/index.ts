@@ -3,15 +3,16 @@ import crypto from 'crypto';
 import fs from 'fs';
 import express from 'express';
 import path from 'path';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-
 const PROJECT_ROOT = process.cwd();
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Model IDs can be overridden in Vercel Project Settings > Environment Variables.
-const GEMINI_PRIMARY_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
+// OpenAI (ChatGPT) model IDs can be overridden in Vercel Project Settings > Environment Variables.
+const OPENAI_PRIMARY_MODEL = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim();
+const OPENAI_FALLBACK_MODEL = (process.env.OPENAI_FALLBACK_MODEL || 'gpt-4o-mini').trim();
+const OPENAI_API_BASE_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1')
+  .trim()
+  .replace(/\/+$/, '');
 
 // ==================== UPSTASH REDIS (VERCEL STORAGE) CONFIG ====================
 // Tự động nhận biến môi trường từ Vercel Storage (Upstash Redis / Vercel KV)
@@ -325,25 +326,90 @@ function validatePassword(p: string): string | null {
   return null;
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = (process.env.GEMINI_API_KEY || '').trim().replace(/^["']|["']$/g, '');
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+interface OpenAIChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+interface OpenAIChatOptions {
+  model: string;
+  messages: OpenAIChatMessage[];
+  temperature?: number;
+  maxTokens?: number;
+  responseFormat?: { type: 'json_object' };
+}
+
+class OpenAIApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function getOpenAIApiKey(): string | null {
+  const apiKey = (process.env.OPENAI_API_KEY || '').trim();
+  if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 45000,
-    },
-  });
+  return apiKey;
+}
+
+async function callOpenAIChatCompletion(apiKey: string, opts: OpenAIChatOptions): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 35000);
+  try {
+    const resp = await fetch(`${OPENAI_API_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: opts.model,
+        messages: opts.messages,
+        temperature: opts.temperature ?? 0.6,
+        ...(typeof opts.maxTokens === 'number' ? { max_tokens: opts.maxTokens } : {}),
+        ...(opts.responseFormat ? { response_format: opts.responseFormat } : {}),
+      }),
+      signal: controller.signal,
+    });
+
+    const rawText = await resp.text();
+    if (!resp.ok) {
+      let detail = rawText;
+      try {
+        const parsed = JSON.parse(rawText) as { error?: { message?: string; code?: string } };
+        if (parsed?.error?.message) {
+          detail = `${parsed.error.code ? `[${parsed.error.code}] ` : ''}${parsed.error.message}`;
+        }
+      } catch {
+        // Keep rawText
+      }
+      throw new OpenAIApiError(resp.status, `OpenAI HTTP ${resp.status}: ${detail}`);
+    }
+
+    const data = JSON.parse(rawText) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    return (data.choices?.[0]?.message?.content ?? '').trim();
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new OpenAIApiError(504, 'OpenAI request timed out (ETIMEDOUT)');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sanitizeErrorSnippet(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   return raw
+    .replace(/sk-[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
     .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED]')
     .replace(/key=[^&\s"']+/gi, 'key=[REDACTED]')
-    .slice(0, 220);
+    .slice(0, 260);
 }
 
 interface IncomingMessage {
@@ -354,7 +420,7 @@ interface IncomingMessage {
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
-// Protect Vercel serverless instances from bursts of simultaneous Gemini calls.
+// Protect Vercel serverless instances from bursts of simultaneous OpenAI (ChatGPT) calls.
 let activeAiRequests = 0;
 const MAX_CONCURRENT_AI_REQUESTS = Math.max(
   1,
@@ -689,14 +755,9 @@ const verifyRoleLogin = (
 };
 
 app.get('/api/health', (_req, res) => {
-  const rawKey = (process.env.GEMINI_API_KEY || '').trim();
-  const hasGeminiKey = Boolean(rawKey && rawKey !== 'MY_GEMINI_API_KEY');
   res.json({
     status: 'connected',
     service: 'EduMind ICT Online',
-    aiConfigured: hasGeminiKey,
-    aiPrimaryModel: GEMINI_PRIMARY_MODEL,
-    aiFallbackModel: GEMINI_FALLBACK_MODEL,
     storage: isRedisEnabled ? 'upstash-redis' : 'local-file',
     persistent: isRedisEnabled,
     timestamp: new Date().toISOString(),
@@ -1676,18 +1737,18 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
       return;
     }
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    const openAiKey = getOpenAIApiKey();
+    if (!openAiKey) {
       res.status(503).json({
         error:
-          'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra mục Settings > Secrets để kích hoạt Trợ lý học tập.',
+          'Chưa cấu hình OPENAI_API_KEY trên máy chủ. Vui lòng thêm OPENAI_API_KEY trong Vercel > Settings > Environment Variables để kích hoạt Trợ lý học tập.',
       });
       return;
     }
 
-    const trimmedHistory = messages.slice(-10).map((m) => ({
-      role: m.role === 'model' ? 'model' : 'user',
-      parts: [{ text: String(m.text ?? '').slice(0, 2000) }],
+    const trimmedHistory: OpenAIChatMessage[] = messages.slice(-10).map((m) => ({
+      role: m.role === 'model' ? 'assistant' : 'user',
+      content: String(m.text ?? '').slice(0, 2000),
     }));
 
     const studentHint = body.userName
@@ -1704,34 +1765,33 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
       '- Giữ câu trả lời súc tích khoảng 120–250 từ trừ khi học sinh yêu cầu giải thích chi tiết hơn.',
     ].join('\n');
 
-    let response;
-    const assistantModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.5-flash'].filter(Boolean))
-    );
-    let lastAssistantErr: unknown = null;
-    for (let i = 0; i < assistantModels.length; i++) {
-      const mName = assistantModels[i];
-      try {
-        response = await ai.models.generateContent({
-          model: mName,
-          contents: trimmedHistory,
-          config: { systemInstruction },
-        });
-        break;
-      } catch (attemptErr) {
-        lastAssistantErr = attemptErr;
-        const attemptMsg = sanitizeErrorSnippet(attemptErr);
-        console.warn(`Assistant model ${mName} failed:`, attemptMsg);
-        if (attemptMsg.includes('403') || attemptMsg.includes('API_KEY_INVALID') || attemptMsg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
-        }
+    const chatMessages: OpenAIChatMessage[] = [
+      { role: 'system', content: systemInstruction },
+      ...trimmedHistory,
+    ];
+
+    let reply = '';
+    try {
+      reply = await callOpenAIChatCompletion(openAiKey, {
+        model: OPENAI_PRIMARY_MODEL,
+        messages: chatMessages,
+        temperature: 0.6,
+        maxTokens: 700,
+      });
+    } catch (primaryErr) {
+      const primaryMsg = sanitizeErrorSnippet(primaryErr);
+      if (!isModelNotFoundError(primaryMsg) || OPENAI_FALLBACK_MODEL === OPENAI_PRIMARY_MODEL) {
+        throw primaryErr;
       }
-    }
-    if (!response) {
-      throw lastAssistantErr ?? new Error('503 UNAVAILABLE');
+      console.warn(`Assistant model ${OPENAI_PRIMARY_MODEL} not found; trying ${OPENAI_FALLBACK_MODEL}.`);
+      reply = await callOpenAIChatCompletion(openAiKey, {
+        model: OPENAI_FALLBACK_MODEL,
+        messages: chatMessages,
+        temperature: 0.6,
+        maxTokens: 700,
+      });
     }
 
-    const reply = response.text?.trim();
     if (!reply) {
       res.status(502).json({
         error: 'Trợ lý chưa tạo được phản hồi phù hợp. Vui lòng thử đặt lại câu hỏi.',
@@ -1744,22 +1804,28 @@ app.post('/api/assistant', aiConcurrencyGuard, async (req, res) => {
     const message = sanitizeErrorSnippet(err);
     console.error('Assistant API error:', message);
 
-    if (message.includes('403') || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    if (
+      message.includes('401') ||
+      message.includes('403') ||
+      message.includes('invalid_api_key') ||
+      message.includes('API_KEY_INVALID') ||
+      message.includes('PERMISSION_DENIED')
+    ) {
       res.status(403).json({
-        error: 'Khóa API chưa hợp lệ hoặc thiếu quyền truy cập. Vui lòng kiểm tra khóa trong Settings > Secrets.',
+        error: 'Khóa OPENAI_API_KEY chưa hợp lệ hoặc hết quyền truy cập. Vui lòng kiểm tra trên Vercel.',
         detail: message,
       });
       return;
     }
-    if (message.includes('429') || message.includes('RESOURCE_EXHAUSTED')) {
+    if (message.includes('429') || message.includes('insufficient_quota') || message.includes('rate_limit')) {
       res.status(429).json({
-        error: 'Hệ thống đang quá tải yêu cầu trong phút này. Vui lòng đợi một chút rồi thử lại.',
+        error: 'Tài khoản OpenAI đang giới hạn lượt gọi hoặc hết hạn mức (quota). Vui lòng kiểm tra Billing hoặc thử lại sau.',
         detail: message,
       });
       return;
     }
     res.status(500).json({
-      error: 'Không thể kết nối Trợ lý học tập ngay lúc này. Vui lòng thử lại sau.',
+      error: 'Không thể kết nối máy chủ ChatGPT (OpenAI) ngay lúc này. Vui lòng thử lại sau.',
       detail: message,
     });
   }
@@ -1912,11 +1978,11 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
           .slice(0, 16)
       : [];
 
-    const ai = getGeminiClient();
-    if (!ai) {
+    const openAiKey = getOpenAIApiKey();
+    if (!openAiKey) {
       res.status(503).json({
         error:
-          'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra mục Settings > Secrets.',
+          'Chưa cấu hình OPENAI_API_KEY trên máy chủ. Vui lòng thêm OPENAI_API_KEY trong Vercel > Settings > Environment Variables.',
       });
       return;
     }
@@ -1961,77 +2027,50 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
       avoidBlock,
     ].join('\n');
 
-    const questionResponseSchema = {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          topic: {
-            type: Type.STRING,
-            description: 'Tên bài học ngắn gọn thuộc chương trình Tin học của khối lớp.',
-          },
-          difficulty: {
-            type: Type.STRING,
-            description: 'Một trong 3 giá trị: easy, medium, hard',
-          },
-          prompt: {
-            type: Type.STRING,
-            description: 'Nội dung câu hỏi trắc nghiệm rõ ràng, súc tích.',
-          },
-          options: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: 'Đúng 4 phương án trả lời ngắn gọn, không kèm chữ cái A/B/C/D.',
-          },
-          correctIndex: {
-            type: Type.INTEGER,
-            description: 'Chỉ số đáp án đúng từ 0 đến 3.',
-          },
-          explanation: {
-            type: Type.STRING,
-            description: 'Lời giải thích ngắn gọn vì sao đáp án đúng.',
-          },
-        },
-        required: ['topic', 'difficulty', 'prompt', 'options', 'correctIndex', 'explanation'],
-      },
-    };
+    const jsonSystemPrompt = [
+      'Bạn là chuyên gia biên soạn đề kiểm tra trắc nghiệm môn Tin học THCS (Chương trình GDPT 2018 - Kết nối tri thức với cuộc sống).',
+      'BẮT BUỘC chỉ trả về một đối tượng JSON hợp lệ có cấu trúc chính xác như sau, không kèm văn bản giải thích ngoài JSON:',
+      '{"questions":[{"topic":"Tên bài học","difficulty":"easy|medium|hard","prompt":"Nội dung câu hỏi","options":["Phương án 1","Phương án 2","Phương án 3","Phương án 4"],"correctIndex":0,"explanation":"Giải thích ngắn gọn"}]}',
+      'Trong đó options luôn có đúng 4 phần tử chuỗi, correctIndex là số nguyên 0, 1, 2 hoặc 3.',
+    ].join('\n');
 
     const requestAi = async (modelName: string) =>
-      ai.models.generateContent({
+      callOpenAIChatCompletion(openAiKey, {
         model: modelName,
-        contents: promptText,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: questionResponseSchema,
-        },
+        messages: [
+          { role: 'system', content: jsonSystemPrompt },
+          { role: 'user', content: promptText },
+        ],
+        temperature: 0.7,
+        responseFormat: { type: 'json_object' },
       });
 
-    let response: Awaited<ReturnType<typeof requestAi>> | null = null;
+    let rawAiOutput: string | null = null;
     let lastErr: unknown = null;
-    const attemptModels = Array.from(
-      new Set([GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL, 'gemini-2.5-flash'].filter(Boolean))
-    );
+    const attemptModels =
+      OPENAI_FALLBACK_MODEL && OPENAI_FALLBACK_MODEL !== OPENAI_PRIMARY_MODEL
+        ? [OPENAI_PRIMARY_MODEL, OPENAI_FALLBACK_MODEL]
+        : [OPENAI_PRIMARY_MODEL];
 
     for (let i = 0; i < attemptModels.length; i++) {
       const modelName = attemptModels[i];
       try {
-        response = await requestAi(modelName);
+        rawAiOutput = await requestAi(modelName);
         break;
       } catch (attemptErr) {
         lastErr = attemptErr;
         const msg = sanitizeErrorSnippet(attemptErr);
         console.warn(`Generate Questions model ${modelName} failed:`, msg);
-        if (msg.includes('403') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
-          throw attemptErr;
-        }
+        if (i === 0 && attemptModels.length > 1 && isModelNotFoundError(msg)) continue;
+        throw attemptErr;
       }
     }
 
-    if (!response) {
+    if (!rawAiOutput) {
       throw lastErr ?? new Error('503 UNAVAILABLE');
     }
 
-    const rawText = (response.text ?? '[]')
+    const rawText = (rawAiOutput ?? '[]')
       .trim()
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -2132,23 +2171,22 @@ app.post('/api/generate-questions', aiConcurrencyGuard, async (req, res) => {
     const message = sanitizeErrorSnippet(err);
     console.error('Generate Questions API error:', message);
 
-    if (message.includes('403') || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    if (
+      message.includes('401') ||
+      message.includes('403') ||
+      message.includes('invalid_api_key') ||
+      message.includes('API_KEY_INVALID') ||
+      message.includes('PERMISSION_DENIED')
+    ) {
       res.status(403).json({
-        error: 'Khóa API chưa hợp lệ hoặc thiếu quyền truy cập. Vui lòng kiểm tra trong Settings > Secrets.',
+        error: 'Khóa OPENAI_API_KEY chưa hợp lệ hoặc thiếu quyền truy cập. Vui lòng kiểm tra trên Vercel.',
         detail: message,
       });
       return;
     }
-    if (message.includes('429') || message.includes('RESOURCE_EXHAUSTED')) {
+    if (message.includes('429') || message.includes('insufficient_quota') || message.includes('rate_limit')) {
       res.status(429).json({
-        error: 'Hệ thống AI đang bận trong phút này. Vui lòng đợi vài giây rồi thử lại.',
-        detail: message,
-      });
-      return;
-    }
-    if (isModelNotFoundError(message)) {
-      res.status(502).json({
-        error: `Model AI chưa khả dụng (${message}). Hãy kiểm tra biến GEMINI_MODEL trên Vercel (nên dùng gemini-2.5-flash).`,
+        error: 'Tài khoản OpenAI đang giới hạn lượt gọi hoặc hết số dư (quota). Vui lòng kiểm tra Billing hoặc thử lại sau.',
         detail: message,
       });
       return;
