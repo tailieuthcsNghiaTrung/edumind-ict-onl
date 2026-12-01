@@ -428,7 +428,7 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                     />
                     <div className="leading-tight">
                       <div className="text-xs font-extrabold">Nam</div>
-                      <div className="text-[11px] text-[#647899]">Hình bé trai</div>
+                      <div className="text-[11px] text-[#647899]">Học sinh nam</div>
                     </div>
                   </button>
 
@@ -452,7 +452,7 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                     />
                     <div className="leading-tight">
                       <div className="text-xs font-extrabold">Nữ</div>
-                      <div className="text-[11px] text-[#647899]">Hình bé gái</div>
+                      <div className="text-[11px] text-[#647899]">Học sinh nữ</div>
                     </div>
                   </button>
                 </div>
