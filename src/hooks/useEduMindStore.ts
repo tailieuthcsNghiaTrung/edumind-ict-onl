@@ -179,6 +179,7 @@ export const STUDENT_GIRL_AVATAR = '/src/assets/images/avatar_student_ict_179526
 export const STUDENT_BOY_AVATAR = '/src/assets/images/avatar_student_boy_1795335365905.jpg';
 export const STUDENT_AVATAR = STUDENT_GIRL_AVATAR;
 export const TEACHER_AVATAR = '/src/assets/images/avatar_teacher_female_1795468577645.jpg';
+export const ADMIN_AVATAR = STUDENT_BOY_AVATAR;
 export const GAMES_BANNER = '/src/assets/images/banner_ict_games_1795268774739.jpg';
 
 const FEMALE_MIDDLE_TOKENS = new Set([
@@ -467,8 +468,10 @@ function loadInitialStaffSession(): StoredStaffSession | null {
       (parsed.token === null ||
         (typeof parsed.token === 'string' && parsed.token.length > 10))
     ) {
+      const staffAvatar =
+        parsed.profile.role === 'admin' ? ADMIN_AVATAR : TEACHER_AVATAR;
       return {
-        profile: { ...parsed.profile, avatarUrl: STUDENT_BOY_AVATAR },
+        profile: { ...parsed.profile, avatarUrl: staffAvatar },
         token: parsed.token ?? null,
       };
     }
@@ -845,6 +848,8 @@ export function useEduMindStore() {
               inferGenderFromVietnameseName(nextName) ??
               'female')
           : undefined;
+      const staffAvatar =
+        prev.role === 'admin' ? ADMIN_AVATAR : TEACHER_AVATAR;
       const next: UserProfile = {
         ...prev,
         ...safePatch,
@@ -854,7 +859,7 @@ export function useEduMindStore() {
         avatarUrl:
           prev.role === 'student'
             ? getStudentAvatarByGender(nextGender, nextName)
-            : TEACHER_AVATAR,
+            : staffAvatar,
       };
       const prevKey = makeStudentProgressKey(prev);
       const nextKey = makeStudentProgressKey(next);
@@ -873,6 +878,8 @@ export function useEduMindStore() {
       profile.role === 'student'
         ? (profile.gender ?? inferGenderFromVietnameseName(normalizedName) ?? 'female')
         : undefined;
+    const staffAvatar =
+      profile.role === 'admin' ? ADMIN_AVATAR : TEACHER_AVATAR;
     const normalizedProfile: UserProfile =
       profile.role === 'student'
         ? {
@@ -884,7 +891,7 @@ export function useEduMindStore() {
           }
         : {
             ...profile,
-            avatarUrl: TEACHER_AVATAR,
+            avatarUrl: staffAvatar,
           };
 
     resetAllSeenQuestions();
