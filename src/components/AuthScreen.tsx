@@ -55,7 +55,7 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
   const [showPassword, setShowPassword] = useState(false);
 
   // First-run setup fields (when Teacher / Admin credentials have not been created yet)
-  const [adminSetupUser, setAdminSetupUser] = useState('HOÀNG KHÔI VỸ');
+  const [adminSetupUser, setAdminSetupUser] = useState('');
   const [adminSetupPass, setAdminSetupPass] = useState('');
   const [adminSetupConfirm, setAdminSetupConfirm] = useState('');
   const [teacherSetupUser, setTeacherSetupUser] = useState('');
@@ -229,8 +229,8 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
               : fbUser.displayName || fbUser.email || 'Giáo viên Tin học',
           role: role === 'admin' || fbUser.email === 'khanhbp0805@gmail.com' ? 'admin' : 'teacher',
           grade: 8,
-          className: role === 'admin' ? 'Quản trị viên' : 'Tổ Tin học THCS',
-          school: 'Trường THCS',
+          className: role === 'admin' ? 'Quản trị viên' : 'Tổ Toán -Tin học THCS Nghĩa Trung',
+          school: 'Trường THCS Nghĩa Trung',
           avatarUrl: TEACHER_AVATAR,
         },
         null
@@ -428,7 +428,6 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                     />
                     <div className="leading-tight">
                       <div className="text-xs font-extrabold">Nam</div>
-                      <div className="text-[11px] text-[#647899]">Học sinh nam</div>
                     </div>
                   </button>
 
@@ -452,7 +451,6 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                     />
                     <div className="leading-tight">
                       <div className="text-xs font-extrabold">Nữ</div>
-                      <div className="text-[11px] text-[#647899]">Học sinh nữ</div>
                     </div>
                   </button>
                 </div>
@@ -534,7 +532,7 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                     type="text"
                     value={adminSetupUser}
                     onChange={(e) => setAdminSetupUser(e.target.value)}
-                    placeholder="Tên đăng nhập Quản trị: HOÀNG KHÔI VỸ"
+                    placeholder="Tên đăng nhập Quản trị:"
                     autoComplete="username"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4E3F7] bg-white text-sm text-[#163A70] focus:outline-none focus:border-[#2563EB]"
                     required
@@ -634,7 +632,7 @@ export default function AuthScreen({ onLogin, noticeMessage }: AuthScreenProps) 
                       onChange={(e) => setUsername(e.target.value)}
                       placeholder={
                         role === 'admin'
-                          ? 'Nhập tên đăng nhập: HOÀNG KHÔI VỸ'
+                          ? 'Nhập tên đăng nhập:'
                           : 'Nhập tên đăng nhập Giáo viên...'
                       }
                       autoComplete="username"
