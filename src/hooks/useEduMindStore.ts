@@ -468,7 +468,7 @@ function loadInitialStaffSession(): StoredStaffSession | null {
         (typeof parsed.token === 'string' && parsed.token.length > 10))
     ) {
       return {
-        profile: { ...parsed.profile, avatarUrl: TEACHER_AVATAR },
+        profile: { ...parsed.profile, avatarUrl: STUDENT_BOY_AVATAR },
         token: parsed.token ?? null,
       };
     }
